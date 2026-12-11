@@ -1,15 +1,36 @@
-# Level 3 Workspace — Live Prompt-Driven Object Segmentation & Localization
+# Level 3 — Prompt-driven object segmentation and localization
 
-This directory is reserved for **Level 3 (Independent Computer Vision Task)** — open [`assessment/level-03/TASK.md`](../../assessment/level-03/TASK.md) for the full problem statement, constraints, and expected outputs.
+## Install (Windows)
+```cmd
+cd /d E:\project-atlas
+python -m pip install -r candidate\vision\requirements.txt
+```
+Python, OpenCV and NumPy may already be installed. `requests` is needed for API mode.
 
-Level 3 is **independent of the ATLAS-6R simulator** and has **no automated `npm run validate` check** — it is evaluated live with an unseen video or frame stream, a plain-English object description, and an evaluator-supplied VLM/LLM API key.
+## Offline demo (no API key)
+The mock box is normalized `x,y,w,h` and is intended for a quick local smoke test:
+```cmd
+python candidate\vision\runner.py --video path\to\clip.mp4 --prompt "red object" --mock-box 0.25,0.25,0.25,0.25
+```
+Webcam:
+```cmd
+python candidate\vision\runner.py --live 0 --prompt "red bottle" --display --mock-box 0.3,0.2,0.2,0.5
+```
+Frame directory:
+```cmd
+python candidate\vision\runner.py --live path\to\frames --prompt "red object" --mock-box 0.25,0.25,0.25,0.25
+```
 
-## Suggested Layout
-- `grounder.*` — Pluggable async plain-English VLM/LLM grounding adapter (configured via `VISION_API_URL`, `VISION_API_KEY`, `VISION_MODEL`) + offline/mock test mode
-- `segmenter_tracker.*` — Fast local segmentation, mask propagation, morphological cleaning, and spatial geometry extractor
-- `runner.*` — CLI supporting `--prompt "<description>"` with both `--video <file>` and `--live <camera|frame_dir|stream>`
-- `test_and_benchmark.*` — Synthetic mask-geometry unit test + sample clip run + CPU FPS benchmark
-- `.env.example` — Template of environment variables for evaluator live API drop-in (never commit real API keys)
-- `out/` — Sample `tracks.jsonl` and `annotated.mp4` verification artifacts
+## Live VLM grounding
+Copy `.env.example` to `.env`, set `VISION_API_URL`, `VISION_API_KEY`, `VISION_MODEL`, then load variables in the shell (or export them in your environment). The adapter expects an OpenAI-compatible `/chat/completions` endpoint returning JSON with `bbox_norm:[x,y,w,h]` and `confidence`. The request runs on a background thread; the frame loop never waits for it.
 
-Update this `README.md` with exact install and run commands so the evaluator can test your pipeline in under 2 minutes.
+## Outputs
+`out/tracks.jsonl` has one record per sampled frame. `out/annotated.mp4` contains the overlay.
+`process_frame(frame, timestamp, description, grounding)` is the shared frame-processing entry point used by both source modes.
+
+## Verification
+```cmd
+python candidate\vision\tests.py
+python candidate\vision\benchmark.py
+```
+Benchmark values are machine-dependent. Report the measured values, not a claimed target.
