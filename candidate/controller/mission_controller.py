@@ -60,7 +60,7 @@ def move_safely(client, position, yaw=0.0):
     print(f"[MOVE] Completed: {position}", flush=True)
 
 
-def pick_object(client, obj):
+def pick_object(client, obj, obstacles, workspace):
     """Pick the detected object and recover from one transient slip."""
 
     position = obj["position"]
@@ -75,8 +75,15 @@ def pick_object(client, obj):
         position[2] + clearance
     ]
 
-    print("[PICK] Moving above object", flush=True)
-    move_safely(client, approach, yaw)
+    print("[PICK] Planning safe route above object", flush=True)
+
+    transfer_safely(
+        client,
+        approach,
+        obstacles,
+        workspace,
+        yaw
+    )
 
     print("[PICK] Moving to grasp position", flush=True)
     move_safely(client, position, yaw)
@@ -109,23 +116,17 @@ def pick_object(client, obj):
 
 
 
-def make_candidate_routes(start, target, obstacles, workspace):
-    """Generate several obstacle-aware detours from detected geometry.
 
-    The planner deliberately proposes alternatives rather than assuming that
-    the closest geometric route is reachable. transfer_safely() checks every
-    waypoint with IK and every joint-space segment with the collision checker.
-    """
+def make_candidate_routes(start, target, obstacles, workspace):
+    """Generate obstacle-aware routes, including usable vertical gaps."""
 
     if not obstacles:
-        # With no obstacles, a direct elevated transfer is sufficient.
         transit_z = max(start[2], target[2])
-        points = [
+        return [("direct", [
             [start[0], start[1], transit_z],
             [target[0], target[1], transit_z],
             target,
-        ]
-        return [("direct", points)]
+        ])]
 
     min_x = float("inf")
     max_x = float("-inf")
@@ -133,6 +134,7 @@ def make_candidate_routes(start, target, obstacles, workspace):
     max_y = float("-inf")
     max_z = float("-inf")
     has_tall_cylinder = False
+    z_intervals = []
 
     for obstacle in obstacles:
         position = obstacle["position"]
@@ -146,7 +148,9 @@ def make_candidate_routes(start, target, obstacles, workspace):
             max_x = max(max_x, position[0] + radius)
             min_y = min(min_y, position[1] - radius)
             max_y = max(max_y, position[1] + radius)
-            max_z = max(max_z, position[2] + height / 2)
+
+            bottom = position[2] - height / 2
+            top = position[2] + height / 2
             has_tall_cylinder = True
         else:
             size = obstacle["size"]
@@ -155,50 +159,79 @@ def make_candidate_routes(start, target, obstacles, workspace):
             max_x = max(max_x, position[0] + size[0] / 2)
             min_y = min(min_y, position[1] - size[1] / 2)
             max_y = max(max_y, position[1] + size[1] / 2)
-            max_z = max(max_z, position[2] + size[2] / 2)
 
-    # A tall obstacle should be bypassed horizontally. For lower obstacles,
-    # also offer a higher transit level; collision checking remains authoritative.
+            bottom = position[2] - size[2] / 2
+            top = position[2] + size[2] / 2
+
+        max_z = max(max_z, top)
+        z_intervals.append((bottom, top))
+
+    # Find vertical gaps between detected obstacle intervals.
+    merged = []
+    for bottom, top in sorted(z_intervals):
+        if not merged or bottom > merged[-1][1]:
+            merged.append([bottom, top])
+        else:
+            merged[-1][1] = max(merged[-1][1], top)
+
+    transit_heights = []
+    min_transit = max(start[2], target[2])
+
+    for i in range(len(merged) - 1):
+        gap_bottom = merged[i][1]
+        gap_top = merged[i + 1][0]
+
+        if gap_top - gap_bottom >= 0.12:
+            for clearance in (0.04, 0.06):
+                candidate = gap_bottom + clearance
+
+                if (
+                    candidate > min_transit
+                    and candidate < gap_top - 0.04
+                    and workspace["zMin"] <= candidate <= workspace["zMax"]
+                ):
+                    transit_heights.append(candidate)
+
+    # Preserve the original high-route alternatives.
     if has_tall_cylinder:
-        transit_heights = [max(start[2], target[2]) + 0.05]
+        transit_heights.append(min_transit + 0.05)
     else:
-        transit_heights = [
-            max(start[2], target[2], max_z + 0.12),
-            max(start[2], target[2], max_z + 0.20),
-        ]
+        transit_heights.extend([
+            max(min_transit, max_z + 0.04),
+            max(min_transit, max_z + 0.08),
+        ])
 
-    # Increasing clearances let the planner try a compact route first, then
-    # wider routes if the arm or carried object clips the obstacle.
-    margins = (0.12, 0.18, 0.24, 0.30)
+    # Remove duplicate heights while preserving their order.
+    transit_heights = list(dict.fromkeys(
+        round(z, 4) for z in transit_heights
+    ))
+
+    margins = (0.06, 0.08, 0.10, 0.12, 0.16, 0.20, 0.24, 0.30)
 
     routes = []
     seen = set()
 
     def add_route(name, points):
-        # Reject points outside the documented workspace.
         valid = all(
-            workspace["xMin"] <= point[0] <= workspace["xMax"]
-            and workspace["yMin"] <= point[1] <= workspace["yMax"]
-            and workspace["zMin"] <= point[2] <= workspace["zMax"]
-            for point in points
+            workspace["xMin"] <= p[0] <= workspace["xMax"]
+            and workspace["yMin"] <= p[1] <= workspace["yMax"]
+            and workspace["zMin"] <= p[2] <= workspace["zMax"]
+            for p in points
         )
+
         if not valid:
             return
 
-        # Avoid duplicate routes when multiple margins produce the same point.
         signature = tuple(
-            tuple(round(value, 4) for value in point)
-            for point in points
+            tuple(round(v, 4) for v in p) for p in points
         )
-        if signature in seen:
-            return
 
-        seen.add(signature)
-        routes.append((name, points))
+        if signature not in seen:
+            seen.add(signature)
+            routes.append((name, points))
 
     for transit_z in transit_heights:
         for margin in margins:
-            # Detour to the left or right of the full detected obstacle envelope.
             for side, offset in (
                 ("left", min_x - margin),
                 ("right", max_x + margin),
@@ -207,13 +240,13 @@ def make_candidate_routes(start, target, obstacles, workspace):
                     [start[0], start[1], transit_z],
                     [offset, start[1], transit_z],
                     [offset, target[1], transit_z],
-                    [target[0], target[1], transit_z],
                     target,
                 ]
-                add_route(f"{side}_m{margin:.2f}_z{transit_z:.2f}", points)
+                add_route(
+                    f"{side}_m{margin:.2f}_z{transit_z:.2f}",
+                    points
+                )
 
-            # Also generate Y-side alternatives. These are useful for obstacles
-            # whose geometry blocks an X-side detour but leaves a Y corridor.
             for side, offset in (
                 ("negative_y", min_y - margin),
                 ("positive_y", max_y + margin),
@@ -222,12 +255,15 @@ def make_candidate_routes(start, target, obstacles, workspace):
                     [start[0], start[1], transit_z],
                     [start[0], offset, transit_z],
                     [target[0], offset, transit_z],
-                    [target[0], target[1], transit_z],
                     target,
                 ]
-                add_route(f"{side}_m{margin:.2f}_z{transit_z:.2f}", points)
+                add_route(
+                    f"{side}_m{margin:.2f}_z{transit_z:.2f}",
+                    points
+                )
 
     return routes
+
 
 
 def transfer_safely(client, destination, obstacles, workspace, yaw=0.0):
@@ -240,6 +276,10 @@ def transfer_safely(client, destination, obstacles, workspace, yaw=0.0):
 
     start = tcp["position"]
     target = destination
+
+    print("[PLANNER] Start TCP:", start, flush=True)
+    print("[PLANNER] Target:", target, flush=True)
+    print("[PLANNER] Tool yaw:", yaw, flush=True)
 
     current_joints = get_data(
         client.get_joint_positions(),
@@ -403,7 +443,12 @@ def run_mission(client):
         "Initialize gripper"
     )
 
-    pick_object(client, obj)
+    pick_object(
+        client,
+        obj,
+        obstacles,
+        workspace
+    )
 
     place_object(
         client,
